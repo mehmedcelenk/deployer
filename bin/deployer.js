@@ -237,7 +237,14 @@ async function cmdDeploy(directTarget, customFlag) {
 
   const project = await spin("Proje hazırlanıyor", async () => {
     try {
-      return await cf(`/accounts/${accId}/pages/projects/${projectName}`);
+      const existing = await cf(`/accounts/${accId}/pages/projects/${projectName}`);
+      if (customFlag) {
+        return await cf(`/accounts/${accId}/pages/projects/${projectName}`, {
+          method: "PATCH",
+          body: JSON.stringify({ build_config: { build_command: buildCmd, destination_dir: outDir } }),
+        });
+      }
+      return existing;
     } catch {
       return await cf(`/accounts/${accId}/pages/projects`, {
         method: "POST",
@@ -285,14 +292,31 @@ async function cmdDeploy(directTarget, customFlag) {
   console.log(c.d(`  Her git push otomatik günceller.\n`));
 }
 
+async function cmdLogs(name) {
+  const { accId } = getCreds();
+  if (!name) return console.error("Kullanım: deployer logs <proje-adı>");
+  const deps = await spin("Son deploy alınıyor", () =>
+    cf(`/accounts/${accId}/pages/projects/${name}/deployments`)
+  );
+  const last = deps[0];
+  if (!last) return console.log(c.d("Henüz deploy yok."));
+  const st = last.latest_stage?.status;
+  const col = st === "success" ? c.g(st) : st === "failure" ? c.r(st) : c.y(st || "bekliyor");
+  console.log(`\n  Durum: ${col} ${c.d("(" + (last.latest_stage?.name || "-") + ")")}\n`);
+  const logs = await cf(`/accounts/${accId}/pages/projects/${name}/deployments/${last.id}/history/logs`);
+  for (const row of (logs.data || []).slice(-15)) console.log("  " + row.line);
+  console.log("");
+}
+
 function help() {
   console.log(`
 ${c.b("deployer")} ${c.d("— tek komutla yayına al")}
 
   ${c.c("deployer")}                    İnteraktif yayınla
   ${c.c("deployer")} <app.domain.com>   Sorusuz tek komut yayınla
-  ${c.c("deployer")} --custom           Build ayarlarını sor
+  ${c.c("deployer")} --custom           Build ayarlarını sor/güncelle
   ${c.c("deployer list")}               Yayındaki projeler
+  ${c.c("deployer logs")} <proje>       Son deploy durumu ve hata logu
   ${c.c("deployer domain list")}        Ana domainler
   ${c.c("deployer domain add")} <dom>   Domain ekle
   ${c.c("deployer domain remove")} <d>  Domain sil
@@ -311,6 +335,7 @@ const [cmd, sub, arg] = pos;
     else if (cmd === "help" || cmd === "-h") help();
     else if (cmd === "login") await cmdLogin();
     else if (cmd === "list") await cmdList();
+    else if (cmd === "logs") await cmdLogs(sub);
     else if (cmd === "domain" && sub === "list") await cmdDomainList();
     else if (cmd === "domain" && sub === "add") await cmdDomainAdd(arg);
     else if (cmd === "domain" && sub === "remove") await cmdDomainRemove(arg);
