@@ -95,7 +95,7 @@ function getGitInfo() {
   try {
     const remote = execSync("git remote get-url origin", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
     const branch = execSync("git rev-parse --abbrev-ref HEAD", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
-    const m = remote.match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/i);
+    const m = remote.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/i);
     if (!m) return null;
     return { branch, owner: m[1], repo: m[2] };
   } catch {
