@@ -8,8 +8,47 @@ import { stdin as input, stdout as output } from "node:process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CFG_DIR = path.join(os.homedir(), ".config", "deployer");
 const LOCAL_ENV = path.resolve(__dirname, "..", ".env");
-const USER_ENV = path.join(os.homedir(), ".config", "deployer", ".env");
+const USER_ENV = path.join(CFG_DIR, ".env");
+const STATE_PATH = path.join(CFG_DIR, "state.json");
+
+const c = {
+  b: (s) => `\x1b[1m${s}\x1b[0m`,
+  d: (s) => `\x1b[2m${s}\x1b[0m`,
+  g: (s) => `\x1b[32m${s}\x1b[0m`,
+  r: (s) => `\x1b[31m${s}\x1b[0m`,
+  y: (s) => `\x1b[33m${s}\x1b[0m`,
+  c: (s) => `\x1b[36m${s}\x1b[0m`,
+};
+
+async function spin(label, fn) {
+  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  let i = 0;
+  const isTTY = process.stdout.isTTY;
+  let timer;
+  if (isTTY) {
+    timer = setInterval(() => {
+      process.stdout.write(`\r${c.c(frames[i++ % frames.length])} ${label}`);
+    }, 80);
+  }
+  try {
+    const res = await fn();
+    if (isTTY) {
+      clearInterval(timer);
+      process.stdout.write(`\r\x1b[K${c.g("✓")} ${label}\n`);
+    } else {
+      console.log(`✓ ${label}`);
+    }
+    return res;
+  } catch (e) {
+    if (isTTY) {
+      clearInterval(timer);
+      process.stdout.write(`\r\x1b[K${c.r("✗")} ${label}\n`);
+    }
+    throw e;
+  }
+}
 
 function loadEnvFile(p) {
   if (!fs.existsSync(p)) return;
@@ -21,44 +60,33 @@ function loadEnvFile(p) {
 loadEnvFile(LOCAL_ENV);
 loadEnvFile(USER_ENV);
 
+function readState() {
+  try { return JSON.parse(fs.readFileSync(STATE_PATH, "utf8")); } catch { return {}; }
+}
+function writeState(patch) {
+  fs.mkdirSync(CFG_DIR, { recursive: true });
+  fs.writeFileSync(STATE_PATH, JSON.stringify({ ...readState(), ...patch }, null, 2));
+}
+
 function getCreds() {
   const token = process.env.CF_API_TOKEN;
   const accId = process.env.CF_ACCOUNT_ID;
   if (!token || !accId) {
-    console.error("Hata: Cloudflare bilgisi yok. Önce 'deployer login' çalıştır.");
+    console.error(c.r("✗ Giriş yapılmamış.") + " Önce: " + c.b("deployer login"));
     process.exit(1);
   }
   return { token, accId };
-}
-
-async function cmdLogin() {
-  const rl = createInterface({ input, output });
-  try {
-    const token = (await rl.question("Cloudflare API Token: ")).trim();
-    const accId = (await rl.question("Cloudflare Account ID: ")).trim();
-    if (!token || !accId) throw new Error("Token ve Account ID boş olamaz.");
-    fs.mkdirSync(path.dirname(USER_ENV), { recursive: true });
-    fs.writeFileSync(USER_ENV, `CF_API_TOKEN=${token}\nCF_ACCOUNT_ID=${accId}\n`, { mode: 0o600 });
-    console.log(`✓ Kaydedildi: ${USER_ENV}`);
-  } finally {
-    rl.close();
-  }
 }
 
 async function cf(endpoint, opts = {}) {
   const { token } = getCreds();
   const res = await fetch("https://api.cloudflare.com/client/v4" + endpoint, {
     ...opts,
-    headers: {
-      Authorization: "Bearer " + token,
-      "Content-Type": "application/json",
-      ...(opts.headers || {}),
-    },
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", ...(opts.headers || {}) },
   });
   const data = await res.json();
   if (!data.success) {
-    const msg = (data.errors || []).map((e) => `${e.code}: ${e.message}`).join("; ") || res.statusText;
-    throw new Error(msg);
+    throw new Error((data.errors || []).map((e) => `${e.code}: ${e.message}`).join("; ") || res.statusText);
   }
   return data.result;
 }
@@ -68,21 +96,21 @@ function getGitInfo() {
     const remote = execSync("git remote get-url origin", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
     const branch = execSync("git rev-parse --abbrev-ref HEAD", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
     const m = remote.match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/i);
-    if (!m) return { remote, branch, owner: null, repo: null };
-    return { remote, branch, owner: m[1], repo: m[2] };
+    if (!m) return null;
+    return { branch, owner: m[1], repo: m[2] };
   } catch {
     return null;
   }
 }
 
-function guessBuildConfig() {
+function guessBuild() {
   const pkgPath = path.resolve(process.cwd(), "package.json");
   if (!fs.existsSync(pkgPath)) return { cmd: "", dir: "." };
   try {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
     const hasBuild = Boolean(pkg.scripts?.build);
-    if (deps.vite || deps.astro) return { cmd: hasBuild ? "npm run build" : "", dir: "dist" };
+    if (deps.vite || deps.astro || deps.svelte) return { cmd: hasBuild ? "npm run build" : "", dir: "dist" };
     if (deps.next) return { cmd: hasBuild ? "npm run build" : "", dir: "out" };
     if (deps["react-scripts"]) return { cmd: "npm run build", dir: "build" };
     return { cmd: hasBuild ? "npm run build" : "", dir: hasBuild ? "dist" : "." };
@@ -91,112 +119,125 @@ function guessBuildConfig() {
   }
 }
 
-async function cmdDomainList() {
-  const zones = await cf("/zones?per_page=50");
-  if (!zones.length) return console.log("Henüz ekli domain yok.");
-  console.log("\nAna Domainler:");
-  for (const z of zones) {
-    const ns = z.status !== "active" ? `  (NS: ${z.name_servers.join(", ")})` : "";
-    console.log(`  • ${z.name}  [${z.status}]${ns}`);
+async function cmdLogin() {
+  const rl = createInterface({ input, output });
+  try {
+    const token = (await rl.question("CF API Token: ")).trim();
+    const accId = (await rl.question("CF Account ID: ")).trim();
+    if (!token || !accId) throw new Error("Token ve Account ID boş olamaz.");
+    fs.mkdirSync(CFG_DIR, { recursive: true });
+    fs.writeFileSync(USER_ENV, `CF_API_TOKEN=${token}\nCF_ACCOUNT_ID=${accId}\n`, { mode: 0o600 });
+    console.log(c.g("✓ Kaydedildi."));
+  } finally {
+    rl.close();
   }
-  console.log("");
+}
+
+async function cmdDomainList() {
+  const zones = await spin("Domainler alınıyor", () => cf("/zones?per_page=50"));
+  if (!zones.length) return console.log(c.d("Domain yok."));
+  for (const z of zones) {
+    const st = z.status === "active" ? c.g("active") : c.y(z.status);
+    console.log(`  ${c.b(z.name)} ${st}`);
+    if (z.status !== "active") console.log(c.d(`    NS: ${z.name_servers.join(", ")}`));
+  }
 }
 
 async function cmdDomainAdd(domain) {
-  const { accId: ACC_ID } = getCreds();
-  if (!domain) return console.error("Kullanım: deployer domain add <domain.com>");
-  const z = await cf("/zones", {
-    method: "POST",
-    body: JSON.stringify({ name: domain.trim().toLowerCase(), account: { id: ACC_ID }, type: "full" }),
-  });
-  console.log(`\n✓ ${z.name} Cloudflare'e eklendi (durum: ${z.status}).`);
-  console.log("Domain sağlayıcında (Name.com vb.) nameserver'ları şunlarla değiştir:");
-  for (const ns of z.name_servers) console.log(`  → ${ns}`);
-  console.log("");
+  if (!domain) return console.error("Kullanım: deployer domain add <domain>");
+  const { accId } = getCreds();
+  const z = await spin(`${domain} ekleniyor`, () =>
+    cf("/zones", { method: "POST", body: JSON.stringify({ name: domain.trim().toLowerCase(), account: { id: accId }, type: "full" }) })
+  );
+  console.log(c.d("Nameserver'ları şunlarla değiştir:"));
+  for (const ns of z.name_servers) console.log(`  ${c.c("→")} ${ns}`);
 }
 
 async function cmdDomainRemove(domain) {
-  if (!domain) return console.error("Kullanım: deployer domain remove <domain.com>");
+  if (!domain) return console.error("Kullanım: deployer domain remove <domain>");
   const zones = await cf(`/zones?name=${encodeURIComponent(domain.trim().toLowerCase())}`);
-  if (!zones.length) return console.error("Domain bulunamadı: " + domain);
+  if (!zones.length) throw new Error("Bulunamadı: " + domain);
   const rl = createInterface({ input, output });
-  const ans = await rl.question(`${domain} Cloudflare'den silinsin mi? (evet/hayır): `);
+  const ans = await rl.question(`${domain} silinsin mi? (e/h): `);
   rl.close();
-  if (ans.trim().toLowerCase() !== "evet") return console.log("İptal edildi.");
-  await cf(`/zones/${zones[0].id}`, { method: "DELETE" });
-  console.log(`✓ ${domain} silindi.`);
+  if (ans.trim().toLowerCase() !== "e") return console.log(c.d("İptal."));
+  await spin(`${domain} siliniyor`, () => cf(`/zones/${zones[0].id}`, { method: "DELETE" }));
 }
 
 async function cmdList() {
-  const { accId: ACC_ID } = getCreds();
-  const projects = await cf(`/accounts/${ACC_ID}/pages/projects`);
-  if (!projects.length) return console.log("Henüz Pages projesi yok.");
-  console.log("\nYayındaki Projeler:");
+  const { accId } = getCreds();
+  const projects = await spin("Projeler alınıyor", () => cf(`/accounts/${accId}/pages/projects`));
+  if (!projects.length) return console.log(c.d("Proje yok."));
   for (const p of projects) {
-    const domains = (p.domains || []).join(", ") || p.subdomain;
-    const repo = p.source?.config ? `${p.source.config.owner}/${p.source.config.repo_name}` : "direct";
-    console.log(`  • ${p.name}  →  ${domains}  (${repo})`);
+    const dom = (p.domains || []).find((d) => !d.endsWith(".pages.dev")) || p.subdomain;
+    console.log(`  ${c.b(p.name)} ${c.d("→")} ${c.c("https://" + dom)}`);
   }
-  console.log("");
 }
 
 async function ensureDnsCname(zoneId, fqdn, target) {
   const existing = await cf(`/zones/${zoneId}/dns_records?name=${encodeURIComponent(fqdn)}`);
-  const rec = existing.find((r) => r.type === "CNAME" || r.type === "A" || r.type === "AAAA");
-  const payload = { type: "CNAME", name: fqdn, content: target, proxied: true, ttl: 1 };
-  if (rec) {
-    await cf(`/zones/${zoneId}/dns_records/${rec.id}`, { method: "PUT", body: JSON.stringify(payload) });
-  } else {
-    await cf(`/zones/${zoneId}/dns_records`, { method: "POST", body: JSON.stringify(payload) });
-  }
+  const rec = existing.find((r) => ["CNAME", "A", "AAAA"].includes(r.type));
+  const body = JSON.stringify({ type: "CNAME", name: fqdn, content: target, proxied: true, ttl: 1 });
+  if (rec) await cf(`/zones/${zoneId}/dns_records/${rec.id}`, { method: "PUT", body });
+  else await cf(`/zones/${zoneId}/dns_records`, { method: "POST", body });
 }
 
-async function cmdDeploy() {
-  const { accId: ACC_ID } = getCreds();
+async function cmdDeploy(directTarget, customFlag) {
+  const { accId } = getCreds();
   const git = getGitInfo();
-  if (!git || !git.owner || !git.repo) {
-    console.error("Hata: Bu klasörde GitHub 'origin' remote bulunamadı.");
-    process.exit(1);
-  }
+  if (!git) throw new Error("Bu klasörde GitHub reposu yok.");
 
-  const zones = await cf("/zones?per_page=50");
-  if (!zones.length) {
-    console.error("Önce bir domain ekle: deployer domain add hiyel.studio");
-    process.exit(1);
-  }
+  const zones = await spin("Domainler yükleniyor", () => cf("/zones?per_page=50"));
+  if (!zones.length) throw new Error("Önce domain ekle: deployer domain add <domain>");
 
-  const rl = createInterface({ input, output });
-  try {
-    console.log(`\nRepo: ${git.owner}/${git.repo} (branch: ${git.branch})`);
-    console.log("\nDomain seç:");
-    zones.forEach((z, i) => console.log(`  ${i + 1}) ${z.name} [${z.status}]`));
-    const dIdx = await rl.question(`Seçim [1-${zones.length}] (varsayılan 1): `);
-    const zone = zones[Math.max(0, (parseInt(dIdx, 10) || 1) - 1)] || zones[0];
+  const guess = guessBuild();
+  let zone, fqdn, buildCmd = guess.cmd, outDir = guess.dir;
 
-    const sub = (await rl.question(`Subdomain (boş = direkt ${zone.name}): `)).trim().toLowerCase();
-    const fqdn = sub ? `${sub}.${zone.name}` : zone.name;
-
-    const guess = guessBuildConfig();
-    const buildCmd = (await rl.question(`Build komutu [${guess.cmd || "yok"}]: `)).trim() || guess.cmd;
-    const outDir = (await rl.question(`Çıktı klasörü [${guess.dir}]: `)).trim() || guess.dir;
-
-    const projectName = fqdn.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 58);
-
-    console.log(`\n→ Pages projesi hazırlanıyor: ${projectName}...`);
-    let project;
+  if (directTarget && directTarget.includes(".")) {
+    fqdn = directTarget.trim().toLowerCase();
+    zone = zones.find((z) => fqdn === z.name || fqdn.endsWith("." + z.name));
+    if (!zone) throw new Error(`Domain Cloudflare'de yok: ${fqdn}`);
+  } else {
+    const rl = createInterface({ input, output });
     try {
-      project = await cf(`/accounts/${ACC_ID}/pages/projects/${projectName}`);
-      console.log("  Mevcut proje bulundu, kullanılıyor.");
+      const last = readState().lastDomain;
+      const defIdx = Math.max(0, zones.findIndex((z) => z.name === last));
+      console.log(`${c.d("Repo:")} ${c.b(git.owner + "/" + git.repo)} ${c.d("(" + git.branch + ")")}`);
+      zones.forEach((z, i) => {
+        const st = z.status === "active" ? c.g("●") : c.y("○");
+        console.log(`  ${c.c(i + 1)}) ${st} ${z.name}`);
+      });
+      const dAns = (await rl.question(`Domain [${defIdx + 1}]: `)).trim();
+      zone = zones[Math.max(0, (parseInt(dAns, 10) || defIdx + 1) - 1)] || zones[defIdx];
+
+      const defSub = git.repo.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+      const subAns = (await rl.question(`Subdomain [${defSub}] (- = kök): `)).trim().toLowerCase();
+      fqdn = subAns === "-" ? zone.name : `${subAns || defSub}.${zone.name}`;
+
+      if (customFlag) {
+        buildCmd = (await rl.question(`Build [${guess.cmd || "yok"}]: `)).trim() || guess.cmd;
+        outDir = (await rl.question(`Klasör [${guess.dir}]: `)).trim() || guess.dir;
+      }
+    } finally {
+      rl.close();
+    }
+  }
+
+  writeState({ lastDomain: zone.name });
+  console.log(c.d(`Build: ${buildCmd || "statik"} → ${outDir}`));
+
+  const projectName = fqdn.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 58);
+
+  const project = await spin(`Proje: ${projectName}`, async () => {
+    try {
+      return await cf(`/accounts/${accId}/pages/projects/${projectName}`);
     } catch {
-      project = await cf(`/accounts/${ACC_ID}/pages/projects`, {
+      return await cf(`/accounts/${accId}/pages/projects`, {
         method: "POST",
         body: JSON.stringify({
           name: projectName,
           production_branch: git.branch,
-          build_config: {
-            build_command: buildCmd,
-            destination_dir: outDir,
-          },
+          build_config: { build_command: buildCmd, destination_dir: outDir },
           source: {
             type: "github",
             config: {
@@ -210,64 +251,66 @@ async function cmdDeploy() {
           },
         }),
       });
-      console.log("  ✓ Proje oluşturuldu ve GitHub'a bağlandı.");
     }
+  });
 
-    const pagesTarget = project.subdomain || `${projectName}.pages.dev`;
+  const target = project.subdomain || `${projectName}.pages.dev`;
 
-    console.log(`→ Custom domain bağlanıyor: ${fqdn}...`);
+  await spin(`Domain: ${fqdn}`, async () => {
     try {
-      await cf(`/accounts/${ACC_ID}/pages/projects/${projectName}/domains`, {
+      await cf(`/accounts/${accId}/pages/projects/${projectName}/domains`, {
         method: "POST",
         body: JSON.stringify({ name: fqdn }),
       });
     } catch (e) {
       if (!e.message.includes("already")) throw e;
     }
+    await ensureDnsCname(zone.id, fqdn, target);
+  });
 
-    console.log(`→ DNS CNAME ayarlanıyor: ${fqdn} → ${pagesTarget}...`);
-    await ensureDnsCname(zone.id, fqdn, pagesTarget);
-
-    console.log("→ İlk deploy tetikleniyor...");
+  await spin("Deploy başlatılıyor", async () => {
     try {
-      await cf(`/accounts/${ACC_ID}/pages/projects/${projectName}/deployments`, { method: "POST" });
-    } catch {
-      // GitHub bağlı yeni projede ilk deploy otomatik başlar
-    }
+      await cf(`/accounts/${accId}/pages/projects/${projectName}/deployments`, { method: "POST" });
+    } catch {}
+  });
 
-    console.log(`\n✓ Hazır! https://${fqdn}`);
-    console.log(`  Bundan sonra '${git.branch}' branch'ine her git push otomatik yayınlanacak.\n`);
-  } finally {
-    rl.close();
-  }
+  console.log(`\n${c.g("✓ Yayında:")} ${c.b("https://" + fqdn)}`);
+  console.log(c.d(`  Her git push otomatik günceller.\n`));
 }
 
 function help() {
   console.log(`
-deployer — Tek komutla Cloudflare Pages + domain/subdomain yayını
+${c.b("deployer")} ${c.d("— tek komutla yayına al")}
 
-Komutlar:
-  deployer                       Bulunduğun repoyu seçtiğin domain/subdomaine bağla ve yayınla
-  deployer login                 Cloudflare API Token & Account ID kaydet
-  deployer list                  Yayındaki projeleri listele
-  deployer domain list           Cloudflare'deki ana domainleri listele
-  deployer domain add <domain>   Yeni ana domain ekle (nameserver'ları verir)
-  deployer domain remove <dom>   Ana domaini kaldır
+  ${c.c("deployer")}                    İnteraktif yayınla
+  ${c.c("deployer")} <app.domain.com>   Sorusuz tek komut yayınla
+  ${c.c("deployer")} --custom           Build ayarlarını sor
+  ${c.c("deployer list")}               Yayındaki projeler
+  ${c.c("deployer domain list")}        Ana domainler
+  ${c.c("deployer domain add")} <dom>   Domain ekle
+  ${c.c("deployer domain remove")} <d>  Domain sil
+  ${c.c("deployer login")}              Cloudflare girişi
 `);
 }
 
-const [, , cmd, sub, arg] = process.argv;
+const args = process.argv.slice(2);
+const customFlag = args.includes("--custom");
+const pos = args.filter((a) => !a.startsWith("--"));
+const [cmd, sub, arg] = pos;
+
 (async () => {
   try {
-    if (!cmd || cmd === "deploy") await cmdDeploy();
+    if (!cmd) await cmdDeploy(null, customFlag);
+    else if (cmd === "help" || cmd === "-h") help();
     else if (cmd === "login") await cmdLogin();
     else if (cmd === "list") await cmdList();
     else if (cmd === "domain" && sub === "list") await cmdDomainList();
     else if (cmd === "domain" && sub === "add") await cmdDomainAdd(arg);
     else if (cmd === "domain" && sub === "remove") await cmdDomainRemove(arg);
+    else if (cmd.includes(".")) await cmdDeploy(cmd, customFlag);
     else help();
   } catch (e) {
-    console.error("\nHata:", e.message);
+    console.error(c.r("✗ " + e.message));
     process.exit(1);
   }
 })();
