@@ -1,0 +1,9 @@
+{
+  "name": "deployer",
+  "version": "1.0.0",
+  "description": "Tek komutla Cloudflare Pages + custom domain/subdomain deploy CLI",
+  "type": "module",
+  "bin": {
+    "deployer": "./bin/deployer.js"
+  }
+}
