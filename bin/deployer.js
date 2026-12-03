@@ -202,21 +202,28 @@ async function cmdDeploy(directTarget, customFlag) {
     try {
       const last = readState().lastDomain;
       const defIdx = Math.max(0, zones.findIndex((z) => z.name === last));
-      console.log(`${c.d("Repo:")} ${c.b(git.owner + "/" + git.repo)} ${c.d("(" + git.branch + ")")}`);
+
+      console.log(`\n  ${c.b(git.owner + "/" + git.repo)} ${c.d("(" + git.branch + ")")}\n`);
+      console.log(`  ${c.b("Hangi domainde yayınlansın?")}`);
       zones.forEach((z, i) => {
         const st = z.status === "active" ? c.g("●") : c.y("○");
-        console.log(`  ${c.c(i + 1)}) ${st} ${z.name}`);
+        console.log(`    ${c.c(i + 1)}) ${st} ${z.name}`);
       });
-      const dAns = (await rl.question(`Domain [${defIdx + 1}]: `)).trim();
+      console.log("");
+      const dAns = (await rl.question(`  Seçim [${defIdx + 1}]: `)).trim();
       zone = zones[Math.max(0, (parseInt(dAns, 10) || defIdx + 1) - 1)] || zones[defIdx];
 
       const defSub = git.repo.toLowerCase().replace(/[^a-z0-9-]/g, "-");
-      const subAns = (await rl.question(`Subdomain [${defSub}] (- = kök): `)).trim().toLowerCase();
+      console.log(`\n  ${c.b("Adres adı ne olsun?")}`);
+      console.log(c.d(`  Enter = ${defSub}.${zone.name}`));
+      console.log(c.d(`  "-"   = direkt ${zone.name}\n`));
+      const subAns = (await rl.question(`  Ad [${defSub}]: `)).trim().toLowerCase();
       fqdn = subAns === "-" ? zone.name : `${subAns || defSub}.${zone.name}`;
 
       if (customFlag) {
-        buildCmd = (await rl.question(`Build [${guess.cmd || "yok"}]: `)).trim() || guess.cmd;
-        outDir = (await rl.question(`Klasör [${guess.dir}]: `)).trim() || guess.dir;
+        console.log("");
+        buildCmd = (await rl.question(`  Build komutu [${guess.cmd || "yok"}]: `)).trim() || guess.cmd;
+        outDir = (await rl.question(`  Çıktı klasörü [${guess.dir}]: `)).trim() || guess.dir;
       }
     } finally {
       rl.close();
@@ -224,11 +231,11 @@ async function cmdDeploy(directTarget, customFlag) {
   }
 
   writeState({ lastDomain: zone.name });
-  console.log(c.d(`Build: ${buildCmd || "statik"} → ${outDir}`));
+  console.log(`\n  ${c.c("→")} ${c.b("https://" + fqdn)} ${c.d(`(${buildCmd || "statik"} → ${outDir})`)}\n`);
 
   const projectName = fqdn.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 58);
 
-  const project = await spin(`Proje: ${projectName}`, async () => {
+  const project = await spin("Proje hazırlanıyor", async () => {
     try {
       return await cf(`/accounts/${accId}/pages/projects/${projectName}`);
     } catch {
