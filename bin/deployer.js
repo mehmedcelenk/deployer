@@ -182,10 +182,81 @@ async function ensureDnsCname(zoneId, fqdn, target) {
   else await cf(`/zones/${zoneId}/dns_records`, { method: "POST", body });
 }
 
+function findWranglerConfig() {
+  for (const f of ["wrangler.jsonc", "wrangler.json"]) {
+    const p = path.resolve(process.cwd(), f);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function stripJsonComments(s) {
+  return s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1").replace(/,\s*([}\]])/g, "$1");
+}
+
+async function deployWorker(cfgPath, fqdn) {
+  let raw = fs.readFileSync(cfgPath, "utf8");
+  const cfg = JSON.parse(stripJsonComments(raw));
+
+  // 1) D1 database placeholder ise otomatik oluştur
+  for (const db of cfg.d1_databases || []) {
+    if (!db.database_id || /^0+(-0+)+$/.test(db.database_id)) {
+      const id = await spin(`D1 hazırlanıyor: ${db.database_name}`, async () => {
+        let out = "";
+        try {
+          out = execSync(`npx wrangler d1 create ${db.database_name}`, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        } catch {
+          out = execSync(`npx wrangler d1 list --json`, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          const found = JSON.parse(out).find((x) => x.name === db.database_name);
+          if (!found) throw new Error("D1 oluşturulamadı: " + db.database_name);
+          return found.uuid;
+        }
+        const m = out.match(/"database_id"\s*:\s*"([0-9a-f-]{36})"/i) || out.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (!m) throw new Error("D1 ID okunamadı.");
+        return m[1];
+      });
+      raw = raw.replace(db.database_id, id);
+      db.database_id = id;
+      fs.writeFileSync(cfgPath, raw);
+    }
+  }
+
+  // 2) Custom domain route ekle
+  const routes = cfg.routes || [];
+  if (!routes.some((r) => (typeof r === "string" ? r === fqdn : r.pattern === fqdn))) {
+    cfg.routes = [...routes, { pattern: fqdn, custom_domain: true }];
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+  }
+
+  // 3) D1 migrations
+  for (const db of cfg.d1_databases || []) {
+    if (db.migrations_dir && fs.existsSync(path.resolve(process.cwd(), db.migrations_dir))) {
+      await spin(`D1 migration: ${db.database_name}`, async () => {
+        execSync(`npx wrangler d1 migrations apply ${db.database_name} --remote`, { stdio: "ignore", input: "y\n" });
+      });
+    }
+  }
+
+  // 4) Build + Deploy
+  const pkgPath = path.resolve(process.cwd(), "package.json");
+  if (fs.existsSync(pkgPath) && JSON.parse(fs.readFileSync(pkgPath, "utf8")).scripts?.build) {
+    await spin("Build alınıyor", async () => {
+      execSync("npm run build", { stdio: "ignore" });
+    });
+  }
+  await spin(`Worker yayınlanıyor: ${fqdn}`, async () => {
+    execSync("npx wrangler deploy", { stdio: "ignore" });
+  });
+
+  console.log(`\n${c.g("✓ Yayında:")} ${c.b("https://" + fqdn)}`);
+  console.log(c.d("  Worker + D1 + Assets aktif.\n"));
+}
+
 async function cmdDeploy(directTarget, customFlag) {
   const { accId } = getCreds();
+  const wranglerCfg = findWranglerConfig();
   const git = getGitInfo();
-  if (!git) throw new Error("Bu klasörde GitHub reposu yok.");
+  if (!git && !wranglerCfg) throw new Error("Bu klasörde GitHub reposu veya wrangler.jsonc yok.");
 
   const zones = await spin("Domainler yükleniyor", () => cf("/zones?per_page=50"));
   if (!zones.length) throw new Error("Önce domain ekle: deployer domain add <domain>");
@@ -203,7 +274,9 @@ async function cmdDeploy(directTarget, customFlag) {
       const last = readState().lastDomain;
       const defIdx = Math.max(0, zones.findIndex((z) => z.name === last));
 
-      console.log(`\n  ${c.b(git.owner + "/" + git.repo)} ${c.d("(" + git.branch + ")")}\n`);
+      const repoLabel = git ? `${git.owner}/${git.repo}` : path.basename(process.cwd());
+      const branchLabel = git ? `(${git.branch})` : "(worker)";
+      console.log(`\n  ${c.b(repoLabel)} ${c.d(branchLabel)}\n`);
       console.log(`  ${c.b("Hangi domainde yayınlansın?")}`);
       zones.forEach((z, i) => {
         const st = z.status === "active" ? c.g("●") : c.y("○");
@@ -213,7 +286,7 @@ async function cmdDeploy(directTarget, customFlag) {
       const dAns = (await rl.question(`  Seçim [${defIdx + 1}]: `)).trim();
       zone = zones[Math.max(0, (parseInt(dAns, 10) || defIdx + 1) - 1)] || zones[defIdx];
 
-      const defSub = git.repo.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+      const defSub = (git ? git.repo : path.basename(process.cwd())).toLowerCase().replace(/[^a-z0-9-]/g, "-");
       console.log(`\n  ${c.b("Adres adı ne olsun?")}`);
       console.log(c.d(`  Enter = ${defSub}.${zone.name}`));
       console.log(c.d(`  "-"   = direkt ${zone.name}\n`));
@@ -231,6 +304,13 @@ async function cmdDeploy(directTarget, customFlag) {
   }
 
   writeState({ lastDomain: zone.name });
+
+  if (wranglerCfg) {
+    console.log(`\n  ${c.c("→")} ${c.b("https://" + fqdn)} ${c.d("(Cloudflare Worker)")}\n`);
+    await deployWorker(wranglerCfg, fqdn);
+    return;
+  }
+
   console.log(`\n  ${c.c("→")} ${c.b("https://" + fqdn)} ${c.d(`(${buildCmd || "statik"} → ${outDir})`)}\n`);
 
   const projectName = fqdn.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 58);
